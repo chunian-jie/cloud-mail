@@ -1,271 +1,234 @@
-name: 🚀 Deploy cloud-mail to Cloudflare Workers
+name: Deploy cloud-mail to Cloudflare Workers
 
 on:
-  push:
-    branches: [ main ]
-    paths:
-      - "mail-worker/**"
-      - "mail-vue/**"
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build and check the update without publishing
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cloud-mail-production
+  cancel-in-progress: false
 
 jobs:
-  Deploy-cloud-mail:
-    name: 🏗️ Build and Deploy
+  prepare:
+    if: github.repository == 'chunian-jie/cloud-mail' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-
-    env:
-      NAME: ${{ secrets.NAME || vars.NAME || 'cloud-mail' }}
-      CUSTOM_DOMAIN: ${{ secrets.CUSTOM_DOMAIN || vars.CUSTOM_DOMAIN }}
-      DOMAIN: ${{ secrets.DOMAIN || vars.DOMAIN }}
-      ADMIN: ${{ secrets.ADMIN || vars.ADMIN }}
-      JWT_SECRET: ${{ secrets.JWT_SECRET || vars.JWT_SECRET }}
-      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN || vars.CLOUDFLARE_API_TOKEN }}
-      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
-      D1_DATABASE_ID: ${{ secrets.D1_DATABASE_ID || vars.D1_DATABASE_ID }}
-      KV_NAMESPACE_ID: ${{ secrets.KV_NAMESPACE_ID || vars.KV_NAMESPACE_ID }}
-      R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME || vars.R2_BUCKET_NAME }}
-      PROJECT_LINK: ${{ secrets.PROJECT_LINK || vars.PROJECT_LINK }}
-      AI_MODEL: ${{ secrets.AI_MODEL || vars.AI_MODEL || '@cf/meta/llama-3.1-8b-instruct' }}
-      CLOUDFLARE_EMAIL: ${{ secrets.CF_EMAIL || vars.CF_EMAIL || false }}
-      ANALYSIS_CACHE: ${{ secrets.ANALYSIS_CACHE || vars.ANALYSIS_CACHE || false }}
-      LINUXDO_CLIENT_ID: ${{ secrets.LINUXDO_CLIENT_ID || vars.LINUXDO_CLIENT_ID }}
-      LINUXDO_CLIENT_SECRET: ${{ secrets.LINUXDO_CLIENT_SECRET || vars.LINUXDO_CLIENT_SECRET }}
-      LINUXDO_CALLBACK_URL: ${{ secrets.LINUXDO_CALLBACK_URL || vars.LINUXDO_CALLBACK_URL }}
-      LINUXDO_SWITCH: ${{ secrets.LINUXDO_SWITCH || vars.LINUXDO_SWITCH }}
-
-
     outputs:
-      worker_url: ${{ steps.deploy.outputs.worker_url }}
-
-
+      target: ${{ steps.source.outputs.target }}
+      tag: ${{ steps.source.outputs.tag }}
     steps:
-      - name: 🚚 检出代码仓库 / Checkout repository
-        uses: actions/checkout@v4
-
-      - name: ⚙ 设置 pnpm / Set up pnpm
-        uses: pnpm/action-setup@v4.1.0
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          version: 9
-
-      - name: ⚙ 设置 Node.js / Set up Node.js
-        uses: actions/setup-node@v4
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
-          node-version: "22"
-          cache: "pnpm"
-          cache-dependency-path: "./mail-worker/pnpm-lock.yaml"
-
-      - name: 📦 安装依赖 / Install dependencies
-        run: pnpm install --frozen-lockfile
-        working-directory: ./mail-worker
-
-      - name: 📡 禁用 Wrangler 遥测 / Disable wrangler telemetry
-        working-directory: ./mail-worker
-        run: pnpm wrangler telemetry disable
-
-      - name: 🛠️ 设置环境 / Set up environment
-        working-directory: ./mail-worker
-        run: |
-          
-          echo "🔐 Starting environment setup..."
-          
-          if [ -z "$JWT_SECRET" ] || grep -q '[?%#/\\]' <<< "$JWT_SECRET"; then
-            echo "❌ JWT_SECRET variable is empty or contains invalid characters (?, %, #, /, \\)."
-            exit 1
-          fi
-          
-          if ! jq -e 'type == "array"' <<< "$DOMAIN" ; then
-            echo "❌ DOMAIN variable must be a JSON array (e.g., [\"example.com\"])."
-            exit 1
-          fi
-          
-          if [ -z "$ADMIN" ]; then
-            echo "❌ ADMIN variable cannot be empty."
-            exit 1
-          fi
-          
-          if [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
-            echo "❌ CLOUDFLARE_ACCOUNT_ID variable cannot be empty."
-            exit 1
-          fi
-          
-          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
-            echo "❌ CLOUDFLARE_API_TOKEN variable cannot be empty."
-            exit 1
-          fi
-          
-          if [ -z "$CUSTOM_DOMAIN" ]; then
-            echo "::warning:: CUSTOM_DOMAIN variable is not set."
-          fi
-          
-          CONFIG_FILE="wrangler-action.toml"
-          
-          if [ -z "$R2_BUCKET_NAME" ]; then
-            sed -i '/\[\[r2_buckets\]\]/,/^$/d' "$CONFIG_FILE"
-          fi
-          
-          if [ -z "$PROJECT_LINK" ]; then
-            sed -i '/^project_link = /d' "$CONFIG_FILE"
-          fi
-          
-          if [ -z "$LINUXDO_CLIENT_ID" ] || [ -z "$LINUXDO_CLIENT_SECRET" ]; then
-            sed -i '/^linuxdo_client_id = /,/^linuxdo_switch = /d' "$CONFIG_FILE"
-          fi
-          
-          if [ -z "$CUSTOM_DOMAIN" ]; then
-            sed -i '/\[\[routes\]\]/,/^$/d' "$CONFIG_FILE"
-          fi
-          
-          if [ "$(printf '%s' "$CLOUDFLARE_EMAIL" | tr '[:upper:]' '[:lower:]')" = "true" ]; then
-            cat >> "$CONFIG_FILE" <<'EOF'
-
-          [[send_email]]
-          name = "email"
-          EOF
-          fi
-
-          sed -i "s|\${NAME}|${NAME}|g" "$CONFIG_FILE"
-          sed -i "s|\${CUSTOM_DOMAIN}|${CUSTOM_DOMAIN}|g" "$CONFIG_FILE"
-          sed -i "s|\"\${DOMAIN}\"|${DOMAIN}|g" "$CONFIG_FILE"
-          sed -i "s|\${ADMIN}|${ADMIN}|g" "$CONFIG_FILE"
-          sed -i "s|\${JWT_SECRET}|${JWT_SECRET}|g" "$CONFIG_FILE"
-          sed -i "s|\${R2_BUCKET_NAME}|${R2_BUCKET_NAME}|g" "$CONFIG_FILE"
-          sed -i "s|\${PROJECT_LINK}|${PROJECT_LINK}|g" "$CONFIG_FILE"
-          sed -i "s|\${ANALYSIS_CACHE}|${ANALYSIS_CACHE}|g" "$CONFIG_FILE"
-          sed -i "s|\${AI_MODEL}|${AI_MODEL}|g" "$CONFIG_FILE"
-          sed -i "s|\${LINUXDO_CLIENT_ID}|${LINUXDO_CLIENT_ID}|g" "$CONFIG_FILE"
-          sed -i "s|\${LINUXDO_CLIENT_SECRET}|${LINUXDO_CLIENT_SECRET}|g" "$CONFIG_FILE"
-          sed -i "s|\${LINUXDO_CALLBACK_URL}|${LINUXDO_CALLBACK_URL}|g" "$CONFIG_FILE"
-          sed -i "s|\${LINUXDO_SWITCH}|${LINUXDO_SWITCH}|g" "$CONFIG_FILE"
-          
-          echo "✅ Environment setup completed."
-
-      - name: ⚡ 设置KV数据库 / Set up KV database
-        working-directory: ./mail-worker
-        run: |
-          
-          CONFIG_FILE="wrangler-action.toml"
-          
-          if [ -n "$KV_NAMESPACE_ID" ]; then
-            sed -i "s|\${KV_NAMESPACE_ID}|${KV_NAMESPACE_ID}|g" "$CONFIG_FILE"
-            echo "✅ Using the database from environment variables."
-            exit 0
-          fi
-          
-          echo "🔍 Checking if the database exists..."
-          
-          set +e
-            KV_LIST=$(pnpm wrangler kv namespace list 2>&1)
-            STATUS=$?
-          set -e
-          
-          if [ $STATUS -ne 0 ]; then
-            echo "$KV_LIST"
-            exit 1
-          fi
-                  
-          if echo "$KV_LIST" | jq -e ".[] | select(.title == \"$NAME\")" >/dev/null; then
-            echo "✅ Database $NAME already exists."
-            KV_ID=$(echo "$KV_LIST" | jq -r ".[] | select(.title == \"$NAME\") | .id")
-            echo "KV_NAMESPACE_ID: $KV_ID"
-          else
-            echo "⚠️ Database $NAME does not exist. Starting creation..."
-            pnpm wrangler kv namespace create $NAME
-            KV_LIST=$(pnpm wrangler kv namespace list)
-            KV_ID=$(echo "$KV_LIST" | jq -r ".[] | select(.title == \"$NAME\") | .id")
-          fi
-          
-          sed -i "s|\${KV_NAMESPACE_ID}|$KV_ID|g" "$CONFIG_FILE"
-          echo "✅ Setup completed."
-
-      - name: 🐬 设置D1数据库 / Set up D1 database
-        working-directory: ./mail-worker
-        run: |
-          
-          CONFIG_FILE="wrangler-action.toml"
-          
-          if [ -n "$D1_DATABASE_ID" ]; then
-            sed -i "s|\${D1_DATABASE_ID}|${D1_DATABASE_ID}|g" "$CONFIG_FILE"
-            echo "✅ Using the database from environment variables."
-            exit 0
-          fi
-          
-          echo "🔍 Checking if the database exists..."
-          
-          set +e
-            DB_LIST=$(pnpm wrangler d1 list --json 2>&1)
-            STATUS=$?
-          set -e
-          
-          if [ $STATUS -ne 0 ]; then
-            echo "$DB_LIST"
-            exit 1
-          fi
-          
-          if echo "$DB_LIST" | jq -e ".[] | select(.name == \"$NAME\")" >/dev/null; then
-            echo "✅ Database $NAME already exists."
-            D1_ID=$(echo "$DB_LIST" | jq -r ".[] | select(.name == \"$NAME\") | .uuid")
-            echo "D1_DATABASE_ID: $D1_ID"
-          else
-            echo "⚠️ Database $NAME does not exist. Starting creation..."
-            pnpm wrangler d1 create $NAME
-            DB_LIST=$(pnpm wrangler d1 list --json)
-            D1_ID=$(echo "$DB_LIST" | jq -r ".[] | select(.name == \"$NAME\") | .uuid")
-          fi
-          
-          sed -i "s|\${D1_DATABASE_ID}|$D1_ID|g" "$CONFIG_FILE"
-          echo "✅ Setup completed."
-
-      - name: 🚀 开始部署 / Start deployment
-        id: deploy
-        working-directory: ./mail-worker
-        run: |
-          echo "🚀 Starting deployment..."
-          pnpm wrangler deploy -c wrangler-action.toml 2>&1 \
-            | tee deploy.log \
-            | grep -v "https://.*\.workers\.dev" \
-            | sed -E 's/env\.domain .*/env.domain (***)/' \
-            || true
-          
-          DEPLOY_EXIT_CODE=${PIPESTATUS[0]}
-          if [ $DEPLOY_EXIT_CODE -ne 0 ]; then
-            exit 1
-          fi
-          
-          WORKER_URL=$(grep -o "https://.*\.workers\.dev" deploy.log || echo "")
-          
-          if [ -n "$WORKER_URL" ]; then
-            echo "::add-mask::$WORKER_URL"
-          fi
-          
-          echo "worker_url=$WORKER_URL" >> $GITHUB_OUTPUT
-          echo "✅ Setup completed."
-
-      - name: ♻️ 初始化数据库 / Initialize database
-        run: |
-          echo "🛠️ Starting database initialization..."
-          sleep 15
-          
-          WORKER_URL="${CUSTOM_DOMAIN:+https://$CUSTOM_DOMAIN}"
-          WORKER_URL="${WORKER_URL:-${{ steps.deploy.outputs.worker_url }}}"
-          
-          if [ -z "$WORKER_URL" ]; then
-            echo "❌ Preview URL not available. Please set CUSTOM_DOMAIN."
-            exit 1
-          fi
-          
-          HTTP_CODE=$(curl -sL -w "%{http_code}" -o response.txt "$WORKER_URL/api/init/${JWT_SECRET}")
-          RESPONSE_BODY=$(cat response.txt)
-
-          if [ "$RESPONSE_BODY" = "success" ]; then
-            echo "✅ Setup completed."
-          else
-            echo "❌ Failed. HTTP: $HTTP_CODE, Response: $RESPONSE_BODY"
-            exit 1
-          fi
-
-      - name: 🗑️ 删除运行记录 / Delete workflow runs
-        uses: GitRML/delete-workflow-runs@main
-        continue-on-error: true
+          node-version: '24'
+      - uses: pnpm/action-setup@f53f5227a9e83886ab598c617f3c170fab62f0d3 # v6
         with:
-          retain_days: '1'
-          keep_minimum_runs: '0'
+          version: 11.25.0
+      - name: Prepare pinned upstream release
+        id: source
+        run: |
+          set -euo pipefail
+          target=d0613ecd8b077fa65105ae745d928b874950e402
+          tag=v3.6.1
+          base=b62deec46d7007778cc236bc484fc9de20137b60
+          if [[ -f .cloud-mail-upstream.json ]]; then
+            base=$(jq -er .commit .cloud-mail-upstream.json)
+          fi
+          [[ "$base" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$base" != "$target" ]]; then
+            git fetch --no-tags --depth=1 https://github.com/maillab/cloud-mail.git "$base" "$target"
+            git diff --binary --full-index "$base" "$target" -- . ':(exclude).github' > "$RUNNER_TEMP/upstream.diff"
+            git apply --3way --index "$RUNNER_TEMP/upstream.diff"
+          fi
+          node --input-type=module <<'JS'
+          import { readFileSync, writeFileSync } from 'node:fs';
+          const api = 'mail-worker/src/api/init-api.js';
+          const impl = 'mail-worker/src/init/init.js';
+          const route = "app.post('/init', (c) => {";
+          const source = readFileSync(api, 'utf8');
+          if (!source.includes(route)) {
+            const init = readFileSync(impl, 'utf8');
+            const old = /async init\(c\) \{\s*const secret = c\.req\.param\('secret'\);\s*if \(secret !== c\.env\.jwt_secret\) \{/;
+            if (!old.test(init)) throw new Error('Upstream initialization changed; review before deploying');
+            writeFileSync(impl, init.replace(old, "async init(c, secret = c.req.param('secret')) {\n\t\tif (!secret || secret !== c.env.jwt_secret) {"));
+            writeFileSync(api, source.trimEnd() + `\n\n${route}
+            const auth = c.req.header('Authorization') || '';
+            return dbInit.init(c, auth.startsWith('Bearer ') ? auth.slice(7) : '');
+          });\n`);
+          }
+          JS
+          jq -n --arg tag "$tag" --arg commit "$target" '{tag:$tag,commit:$commit}' > .cloud-mail-upstream.json
+          git add -- .cloud-mail-upstream.json mail-worker/src/api/init-api.js mail-worker/src/init/init.js
+          git diff --cached --binary --full-index > "$RUNNER_TEMP/update.patch"
+          printf 'target=%s\ntag=%s\n' "$target" "$tag" >> "$GITHUB_OUTPUT"
+      - name: Build and validate Worker
+        run: |
+          pnpm --dir mail-vue install --frozen-lockfile
+          pnpm --dir mail-worker install --frozen-lockfile
+          pnpm --dir mail-worker exec wrangler deploy --dry-run --config wrangler.toml
+        env:
+          WRANGLER_SEND_METRICS: 'false'
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: cloud-mail-update
+          path: ${{ runner.temp }}/update.patch
+          retention-days: 2
+
+  publish:
+    needs: prepare
+    if: inputs.dry_run == false
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      commit: ${{ steps.publish.outputs.commit }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: cloud-mail-update
+          path: ${{ runner.temp }}
+      - name: Publish verified changes
+        id: publish
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          UPSTREAM_COMMIT: ${{ needs.prepare.outputs.target }}
+        run: |
+          set -euo pipefail
+          git fetch origin main
+          test "$(git rev-parse origin/main)" = "$GITHUB_SHA"
+          if [[ -s "$RUNNER_TEMP/update.patch" ]]; then
+            git apply --index "$RUNNER_TEMP/update.patch"
+            if ! git diff --cached --quiet -- .github; then
+              echo "::error::Upstream update unexpectedly changes workflow files"
+              exit 1
+            fi
+            git -c user.name='github-actions[bot]' \
+                -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+                commit -m "Sync cloud-mail $RELEASE_TAG"
+            git push origin HEAD:refs/heads/main
+          fi
+          test "$(jq -er .commit .cloud-mail-upstream.json)" = "$UPSTREAM_COMMIT"
+          printf 'commit=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    needs: [prepare, publish]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.publish.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+      - uses: pnpm/action-setup@f53f5227a9e83886ab598c617f3c170fab62f0d3 # v6
+        with:
+          version: 11.25.0
+      - name: Build production assets
+        env:
+          FORK_COMMIT: ${{ needs.publish.outputs.commit }}
+        run: |
+          jq --arg fork "$FORK_COMMIT" '. + {forkCommit:$fork}' .cloud-mail-upstream.json > mail-vue/public/deployment-version.json
+          pnpm --dir mail-vue install --frozen-lockfile
+          pnpm --dir mail-vue run build
+          pnpm --dir mail-worker install --frozen-lockfile
+      - name: Preserve production bindings and prepare Wrangler config
+        working-directory: mail-worker
+        env:
+          D1_DATABASE_ID: ${{ vars.D1_DATABASE_ID }}
+          KV_NAMESPACE_ID: ${{ vars.KV_NAMESPACE_ID }}
+          CUSTOM_DOMAIN: ${{ vars.CUSTOM_DOMAIN }}
+          R2_BUCKET_NAME: ${{ vars.R2_BUCKET_NAME }}
+          WRANGLER_SEND_METRICS: 'false'
+        run: |
+          node --input-type=module <<'JS'
+          import { writeFileSync } from 'node:fs';
+          import { experimental_readRawConfig } from 'wrangler';
+          const { D1_DATABASE_ID, KV_NAMESPACE_ID, CUSTOM_DOMAIN, R2_BUCKET_NAME } = process.env;
+          if (!/^[a-f0-9-]{36}$/.test(D1_DATABASE_ID) || !/^[a-f0-9]{32}$/.test(KV_NAMESPACE_ID)
+              || !/^[a-z0-9.-]+\.[a-z]{2,}$/i.test(CUSTOM_DOMAIN)) {
+            throw new Error('Explicit production D1, KV and custom domain variables are required');
+          }
+          const { build, vars, ...config } = experimental_readRawConfig({ config: 'wrangler.toml' }).rawConfig;
+          Object.assign(config, {
+            name: 'cloud-mail',
+            keep_vars: true,
+            workers_dev: false,
+            preview_urls: false,
+            routes: [{ pattern: CUSTOM_DOMAIN, custom_domain: true }],
+            d1_databases: [{ binding: 'db', database_name: 'clouldmail', database_id: D1_DATABASE_ID }],
+            kv_namespaces: [{ binding: 'kv', id: KV_NAMESPACE_ID }],
+            ...(R2_BUCKET_NAME ? { r2_buckets: [{ binding: 'r2', bucket_name: R2_BUCKET_NAME }] } : {})
+          });
+          writeFileSync('wrangler.production.json', JSON.stringify(config));
+          JS
+      - name: Deploy and verify production
+        working-directory: mail-worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          JWT_SECRET: ${{ secrets.JWT_SECRET }}
+          CUSTOM_DOMAIN: ${{ vars.CUSTOM_DOMAIN }}
+          D1_DATABASE_ID: ${{ vars.D1_DATABASE_ID }}
+          KV_NAMESPACE_ID: ${{ vars.KV_NAMESPACE_ID }}
+          FORK_COMMIT: ${{ needs.publish.outputs.commit }}
+          UPSTREAM_COMMIT: ${{ needs.prepare.outputs.target }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          WRANGLER_SEND_METRICS: 'false'
+        run: |
+          set -euo pipefail
+          : "${CLOUDFLARE_API_TOKEN:?Configure the Cloudflare API token}"
+          : "${CLOUDFLARE_ACCOUNT_ID:?Configure the production account ID}"
+          : "${JWT_SECRET:?Configure the existing production JWT secret}"
+          api="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/cloud-mail"
+          cf_get() { curl -fsS --max-time 20 -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" "$api/$1"; }
+          check_bindings() {
+            cf_get settings | jq -e --arg db "$D1_DATABASE_ID" --arg kv "$KV_NAMESPACE_ID" '
+              .result.bindings as $bindings | .success and
+              any($bindings[]; .name == "db" and .type == "d1" and .id == $db) and
+              any($bindings[]; .name == "kv" and .type == "kv_namespace" and .namespace_id == $kv) and
+              all(["domain","admin","jwt_secret"][]; . as $name | $bindings | any(.name == $name))
+            ' >/dev/null
+          }
+          check_bindings
+          cf_get settings | jq -e '
+            any(.result.bindings[]; .name == "jwt_secret" and (.type == "secret_text" or .text == env.JWT_SECRET))
+          ' >/dev/null
+          previous=$(cf_get deployments | jq -er '.result.deployments[0].versions[0].version_id')
+          echo "Previous Worker version: $previous"
+          pnpm exec wrangler deploy --config wrangler.production.json --message "$RELEASE_TAG $FORK_COMMIT" | tee "$RUNNER_TEMP/deploy.log"
+          deployed=$(sed -n 's/^Current Version ID: \([a-f0-9-]*\).*/\1/p' "$RUNNER_TEMP/deploy.log" | tail -1)
+          [[ "$deployed" =~ ^[a-f0-9-]{36}$ ]]
+          url="https://$CUSTOM_DOMAIN"
+          retry() {
+            for attempt in {1..12}; do
+              if "$@"; then return 0; fi
+              sleep 5
+            done
+            return 1
+          }
+          version_matches() {
+            cf_get deployments | jq -e --arg id "$deployed" '
+              .result.deployments[0].versions == [{version_id:$id,percentage:100}]
+              or (.result.deployments[0].versions | any(.version_id == $id and .percentage == 100))
+            ' >/dev/null &&
+            curl -fsS --max-time 15 "$url/deployment-version.json?run=$GITHUB_RUN_ID" |
+              jq -e --arg fork "$FORK_COMMIT" --arg upstream "$UPSTREAM_COMMIT" --arg tag "$RELEASE_TAG" '
+                .forkCommit == $fork and .commit == $upstream and .tag == $tag
+              ' >/dev/null
+          }
+          retry version_matches
+          [[ "$(curl -fsS --max-time 45 -X POST -H "Authorization: Bearer $JWT_SECRET" "$url/api/init")" == success ]]
+          check_bindings
+          curl -fsS --max-time 15 "$url/" | grep -F '<title>Cloud Mail</title>' >/dev/null
+          curl -fsS --max-time 15 "$url/api/setting/websiteConfig" | jq -e '.code == 200 and (.data | type == "object")' >/dev/null
+          printf 'Verified %s (%s), Worker %s at 100%%.\n' "$RELEASE_TAG" "$FORK_COMMIT" "$deployed" | tee -a "$GITHUB_STEP_SUMMARY"
