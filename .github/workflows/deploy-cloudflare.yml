@@ -158,13 +158,13 @@ jobs:
               || !/^[a-z0-9.-]+\.[a-z]{2,}$/i.test(CUSTOM_DOMAIN)) {
             throw new Error('Explicit production D1, KV and custom domain variables are required');
           }
-          const { build, vars, ...config } = experimental_readRawConfig({ config: 'wrangler.toml' }).rawConfig;
+          // The dashboard owns the existing custom domain, not Wrangler.
+          const { build, vars, route, routes, ...config } = experimental_readRawConfig({ config: 'wrangler.toml' }).rawConfig;
           Object.assign(config, {
             name: 'cloud-mail',
             keep_vars: true,
             workers_dev: false,
             preview_urls: false,
-            routes: [{ pattern: CUSTOM_DOMAIN, custom_domain: true }],
             d1_databases: [{ binding: 'db', database_name: 'clouldmail', database_id: D1_DATABASE_ID }],
             kv_namespaces: [{ binding: 'kv', id: KV_NAMESPACE_ID }],
             ...(R2_BUCKET_NAME ? { r2_buckets: [{ binding: 'r2', bucket_name: R2_BUCKET_NAME }] } : {})
@@ -189,8 +189,14 @@ jobs:
           : "${CLOUDFLARE_API_TOKEN:?Configure the Cloudflare API token}"
           : "${CLOUDFLARE_ACCOUNT_ID:?Configure the production account ID}"
           : "${JWT_SECRET:?Configure the existing production JWT secret}"
-          api="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/cloud-mail"
-          cf_get() { curl -fsS --max-time 20 -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" "$api/$1"; }
+          api="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID"
+          cf_get() { curl -fsS --max-time 20 -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" "$api/workers/scripts/cloud-mail/$1"; }
+          check_domain() {
+            curl -fsS --max-time 20 -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" "$api/workers/domains?service=cloud-mail" |
+              jq -e --arg domain "$CUSTOM_DOMAIN" '
+                .success and any(.result[]; .hostname == $domain and .service == "cloud-mail" and .environment == "production")
+              ' >/dev/null
+          }
           check_bindings() {
             cf_get settings | jq -e --arg db "$D1_DATABASE_ID" --arg kv "$KV_NAMESPACE_ID" '
               .result.bindings as $bindings | .success and
@@ -199,6 +205,7 @@ jobs:
               all(["domain","admin","jwt_secret"][]; . as $name | $bindings | any(.name == $name))
             ' >/dev/null
           }
+          check_domain
           check_bindings
           cf_get settings | jq -e '
             any(.result.bindings[]; .name == "jwt_secret" and (.type == "secret_text" or .text == env.JWT_SECRET))
@@ -218,8 +225,8 @@ jobs:
           }
           version_matches() {
             cf_get deployments | jq -e --arg id "$deployed" '
-              .result.deployments[0].versions == [{version_id:$id,percentage:100}]
-              or (.result.deployments[0].versions | any(.version_id == $id and .percentage == 100))
+              .success and (.result.deployments[0].versions |
+                length == 1 and .[0].version_id == $id and .[0].percentage == 100)
             ' >/dev/null &&
             curl -fsS --max-time 15 "$url/deployment-version.json?run=$GITHUB_RUN_ID" |
               jq -e --arg fork "$FORK_COMMIT" --arg upstream "$UPSTREAM_COMMIT" --arg tag "$RELEASE_TAG" '
@@ -228,7 +235,10 @@ jobs:
           }
           retry version_matches
           [[ "$(curl -fsS --max-time 45 -X POST -H "Authorization: Bearer $JWT_SECRET" "$url/api/init")" == success ]]
+          check_domain
           check_bindings
+          crons=$(jq -c '.triggers.crons | sort' wrangler.production.json)
+          cf_get schedules | jq -e --argjson crons "$crons" '.success and ([.result.schedules[].cron] | sort) == $crons' >/dev/null
           curl -fsS --max-time 15 "$url/" | grep -F '<title>Cloud Mail</title>' >/dev/null
           curl -fsS --max-time 15 "$url/api/setting/websiteConfig" | jq -e '.code == 200 and (.data | type == "object")' >/dev/null
           printf 'Verified %s (%s), Worker %s at 100%%.\n' "$RELEASE_TAG" "$FORK_COMMIT" "$deployed" | tee -a "$GITHUB_STEP_SUMMARY"
