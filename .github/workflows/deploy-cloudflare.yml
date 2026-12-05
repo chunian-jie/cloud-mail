@@ -209,20 +209,37 @@ jobs:
                 .success and any(.result[]; .hostname == $domain and .service == "cloud-mail" and .environment == "production")
               ' >/dev/null
           }
+          # The script settings response can omit bindings attached to the deployed version.
           check_bindings() {
-            cf_get settings | jq -e --arg db "$D1_DATABASE_ID" --arg kv "$KV_NAMESPACE_ID" '
-              .result.bindings as $bindings | .success and
+            cf_get "versions/$1" | jq -e --arg db "$D1_DATABASE_ID" --arg kv "$KV_NAMESPACE_ID" '
+              .result.resources.bindings as $bindings | .success and
               any($bindings[]; .name == "db" and .type == "d1" and .id == $db) and
               any($bindings[]; .name == "kv" and .type == "kv_namespace" and .namespace_id == $kv) and
               all(["domain","admin","jwt_secret"][]; . as $name | $bindings | any(.name == $name))
             ' >/dev/null
           }
-          check_domain
-          check_bindings
-          cf_get settings | jq -e '
-            any(.result.bindings[]; .name == "jwt_secret" and (.type == "secret_text" or .text == env.JWT_SECRET))
-          ' >/dev/null
-          previous=$(cf_get deployments | jq -er '.result.deployments[0].versions[0].version_id')
+          check_migration_secret() {
+            cf_get "versions/$1" | jq -e '
+              .success and any(.result.resources.bindings[]; .name == "jwt_secret" and
+                (.type == "secret_text" or .text == env.JWT_SECRET))
+            ' >/dev/null
+          }
+          require_check() {
+            local failure="$1"
+            shift
+            if ! "$@"; then
+              printf '::error::%s\n' "$failure" >&2
+              exit 1
+            fi
+          }
+          check_domain || { echo "::error::Production custom domain did not match."; exit 1; }
+          previous=$(cf_get deployments | jq -er '
+            .result.deployments[0].versions as $versions |
+            select(.success and ($versions | length) == 1 and $versions[0].percentage == 100) |
+            $versions[0].version_id | select(type == "string" and test("^[a-f0-9-]{36}$"))
+          ') || { echo "::error::Could not identify the single active production Worker version."; exit 1; }
+          require_check "Active Worker bindings did not match the configured production resources." check_bindings "$previous"
+          require_check "Active Worker migration secret did not match the configured secret." check_migration_secret "$previous"
           echo "Previous Worker version: $previous"
           pnpm exec wrangler deploy --config wrangler.production.json --message "$RELEASE_TAG $FORK_COMMIT" | tee "$RUNNER_TEMP/deploy.log"
           deployed=$(sed -n 's/^Current Version ID: \([a-f0-9-]*\).*/\1/p' "$RUNNER_TEMP/deploy.log" | tail -1)
@@ -247,8 +264,8 @@ jobs:
           }
           retry version_matches
           [[ "$(curl -fsS --max-time 45 -X POST -H "Authorization: Bearer $JWT_SECRET" "$url/api/init")" == success ]]
-          check_domain
-          check_bindings
+          require_check "Production custom domain did not match after deployment." check_domain
+          require_check "Deployed Worker bindings did not match the configured production resources." check_bindings "$deployed"
           crons=$(jq -c '.triggers.crons | sort' wrangler.production.json)
           cf_get schedules | jq -e --argjson crons "$crons" '.success and ([.result.schedules[].cron] | sort) == $crons' >/dev/null
           curl -fsS --max-time 15 "$url/" | grep -F '<title>Cloud Mail</title>' >/dev/null
